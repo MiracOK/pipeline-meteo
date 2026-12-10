@@ -1,0 +1,10 @@
+[
+  {"city_id": "paris", "name": "Paris", "latitude": 48.8566, "longitude": 2.3522},
+  {"city_id": "lyon", "name": "Lyon", "latitude": 45.764, "longitude": 4.8357},
+  {"city_id": "marseille", "name": "Marseille", "latitude": 43.2965, "longitude": 5.3698},
+  {"city_id": "toulouse", "name": "Toulouse", "latitude": 43.6047, "longitude": 1.4442},
+  {"city_id": "lille", "name": "Lille", "latitude": 50.6292, "longitude": 3.0573},
+  {"city_id": "bordeaux", "name": "Bordeaux", "latitude": 44.8378, "longitude": -0.5792},
+  {"city_id": "strasbourg", "name": "Strasbourg", "latitude": 48.5734, "longitude": 7.7521},
+  {"city_id": "brest", "name": "Brest", "latitude": 48.3904, "longitude": -4.4861}
+]

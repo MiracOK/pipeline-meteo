@@ -21,6 +21,12 @@ HTTP_TIMEOUT = float(os.getenv("HTTP_TIMEOUT_SECONDS", "10"))
 HTTP_MAX_RETRIES = int(os.getenv("HTTP_MAX_RETRIES", "5"))
 HISTORY_DAYS = int(os.getenv("HISTORY_DAYS", "35"))
 
+KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:29092")
+TOPIC_MEASUREMENTS = os.getenv("TOPIC_MEASUREMENTS", "meteo.measurements")
+TOPIC_REJECTS = os.getenv("TOPIC_REJECTS", "meteo.rejects")
+CONSUMER_GROUP = os.getenv("CONSUMER_GROUP", "meteo-consumer")
+POLL_INTERVAL = int(os.getenv("POLL_INTERVAL_SECONDS", "900"))
+
 
 @dataclass(frozen=True)
 class City:

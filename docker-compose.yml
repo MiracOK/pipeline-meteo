@@ -1,5 +1,21 @@
 name: pipeline-meteo
 
+x-app: &app
+  build: .
+  environment:
+    POSTGRES_HOST: postgres
+    POSTGRES_PORT: "5432"
+    POSTGRES_USER: ${POSTGRES_USER:-meteo}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me}
+    POSTGRES_DB: ${POSTGRES_DB:-meteo}
+    DATA_DIR: /app/data
+    HISTORY_DAYS: ${HISTORY_DAYS:-35}
+    HTTP_TIMEOUT_SECONDS: ${HTTP_TIMEOUT_SECONDS:-10}
+    HTTP_MAX_RETRIES: ${HTTP_MAX_RETRIES:-5}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  volumes:
+    - ./data:/app/data
+
 services:
   kafka:
     image: apache/kafka:3.9.1
@@ -55,6 +71,14 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+
+  batch:
+    <<: *app
+    command: python -m meteo.batch
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
 
 volumes:
   pgdata:

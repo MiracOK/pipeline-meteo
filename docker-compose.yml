@@ -13,6 +13,13 @@ x-app: &app
     HTTP_TIMEOUT_SECONDS: ${HTTP_TIMEOUT_SECONDS:-10}
     HTTP_MAX_RETRIES: ${HTTP_MAX_RETRIES:-5}
     LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    REDIS_HOST: redis
+    REDIS_PORT: "6379"
+    PRODUCER_MODE: ${PRODUCER_MODE:-simulation}
+    POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-900}
+    SIMULATION_RATE: ${SIMULATION_RATE:-20}
+    SIMULATION_INVALID_RATIO: ${SIMULATION_INVALID_RATIO:-0.03}
   volumes:
     - ./data:/app/data
 
@@ -79,6 +86,28 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+
+  producer:
+    <<: *app
+    command: python -m meteo.stream.producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      batch:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  consumer:
+    <<: *app
+    command: python -m meteo.stream.consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   pgdata:

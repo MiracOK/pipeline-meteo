@@ -43,6 +43,7 @@ htmlcov/
 # Couche brute (JSON Lines) et données générées
 data/raw/
 *.jsonl
+!data/sample/**/*.jsonl
 *.parquet
 
 # Persistance locale des conteneurs (PostgreSQL, Redis, Kafka, MongoDB)

@@ -6,9 +6,10 @@ import threading
 import time
 
 import psycopg
+import redis
 from confluent_kafka import KafkaException, TopicPartition
 
-from meteo import config, db
+from meteo import config, db, redis_store
 from meteo.kafka_utils import ensure_topics, make_consumer
 from meteo.transform import normalize
 
@@ -29,7 +30,7 @@ def decode(msg):
     return data
 
 
-def process(conn, msg):
+def process(conn, rds, msg):
     try:
         data = decode(msg)
     except (TypeError, ValueError) as exc:
@@ -49,7 +50,7 @@ def process(conn, msg):
         handle_invalid(msg, f"refusé par PostgreSQL ({exc.diag.message_primary})")
         return False
 
-    # Point d'insertion du lot 4 : mise à jour de Redis, après PostgreSQL et avant le commit de l'offset.
+    redis_store.store(rds, data["dataset"], record)
     return True
 
 
@@ -77,6 +78,7 @@ def main():
     ensure_topics()
     conn = db.connect()
     db.sync_cities(conn)
+    rds = redis_store.connect()
     consumer = make_consumer()
     consumer.subscribe([config.TOPIC_MEASUREMENTS])
     log.info("consommateur %s abonné à %s", config.CONSUMER_GROUP, config.TOPIC_MEASUREMENTS)
@@ -90,10 +92,15 @@ def main():
                 log.error("erreur Kafka : %s", msg.error())
             elif msg is not None:
                 try:
-                    ok = process(conn, msg)
+                    ok = process(conn, rds, msg)
                 except psycopg.OperationalError as exc:
                     log.error("PostgreSQL indisponible (%s), nouvel essai dans %d s", exc, RETRY_DELAY)
                     conn = reconnect(conn, stop)
+                    consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
+                    continue
+                except redis.ConnectionError as exc:
+                    log.error("Redis indisponible (%s), nouvel essai dans %d s", exc, RETRY_DELAY)
+                    stop.wait(RETRY_DELAY)
                     consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
                     continue
                 commit_offset(consumer, msg)

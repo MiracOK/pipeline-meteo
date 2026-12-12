@@ -27,6 +27,9 @@ TOPIC_REJECTS = os.getenv("TOPIC_REJECTS", "meteo.rejects")
 CONSUMER_GROUP = os.getenv("CONSUMER_GROUP", "meteo-consumer")
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL_SECONDS", "900"))
 
+REDIS_HOST = os.getenv("REDIS_HOST", "localhost")
+REDIS_PORT = int(os.getenv("REDIS_PORT", "6379"))
+
 
 @dataclass(frozen=True)
 class City:

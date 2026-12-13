@@ -1,10 +1,11 @@
+import json
 import logging
 import time
 from datetime import datetime, timezone
 
 import redis
 
-from meteo import config
+from meteo import alerts, config
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +51,17 @@ def connect(attempts=30, delay=2):
             time.sleep(delay)
 
 
+def update_alerts(client, pipe, city_id):
+    active = alerts.evaluate(client.hgetall(latest_key(city_id)))
+    if active:
+        pipe.hset("meteo:alerts:active", city_id, json.dumps(active, ensure_ascii=False))
+    else:
+        pipe.hdel("meteo:alerts:active", city_id)
+    for alert in active:
+        score = datetime.fromisoformat(alert["observed_at"]).timestamp()
+        pipe.zadd("meteo:alerts:log", {f"{city_id}|{alert['code']}|{alert['observed_at']}": score})
+
+
 def store(client, dataset, record):
     city_id = record["city_id"]
     observed_at = record["observed_at"]
@@ -65,6 +77,7 @@ def store(client, dataset, record):
         for name, (ranking_dataset, column) in RANKINGS.items():
             if ranking_dataset == dataset and record.get(column) is not None:
                 pipe.zadd(f"meteo:rank:{name}", {city_id: record[column]})
+        update_alerts(client, pipe, city_id)
     pipe.pfadd(f"meteo:distinct:{city_id}", f"{dataset}|{observed_at.isoformat()}")
     pipe.hincrby("meteo:stats", "messages_ok", 1)
     pipe.hincrby("meteo:stats", f"ok_{dataset}", 1)

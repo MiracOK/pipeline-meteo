@@ -4,13 +4,14 @@ import logging
 import signal
 import threading
 import time
+from datetime import datetime, timezone
 
 import psycopg
 import redis
 from confluent_kafka import KafkaException, TopicPartition
 
 from meteo import config, db, redis_store
-from meteo.kafka_utils import ensure_topics, make_consumer
+from meteo.kafka_utils import ensure_topics, make_consumer, make_producer
 from meteo.transform import normalize
 
 log = logging.getLogger("meteo.stream.consumer")
@@ -19,8 +20,42 @@ RETRY_DELAY = 5
 LOG_INTERVAL = 60
 
 
-def handle_invalid(msg, reason):
+def save_reject(conn, reason, raw):
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        payload = {"raw": raw}
+    city_id = payload.get("city_id")
+    try:
+        db.insert_reject(conn, "stream", reason, payload, payload.get("dataset"),
+                         city_id if isinstance(city_id, str) else None)
+        conn.commit()
+    except psycopg.Error as exc:
+        with contextlib.suppress(psycopg.Error):
+            conn.rollback()
+        log.error("rejet non enregistré dans PostgreSQL : %s", exc)
+
+
+def handle_invalid(producer, conn, rds, msg, reason):
     log.warning("message invalide (partition %d, offset %d) : %s", msg.partition(), msg.offset(), reason)
+    raw = (msg.value() or b"").decode("utf-8", errors="replace")
+    key = msg.key().decode("utf-8", errors="replace") if msg.key() else None
+    reject = {
+        "reason": reason,
+        "topic": msg.topic(),
+        "partition": msg.partition(),
+        "offset": msg.offset(),
+        "key": key,
+        "raw": raw,
+        "rejected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    producer.produce(config.TOPIC_REJECTS, key=msg.key(), value=json.dumps(reject, ensure_ascii=False).encode("utf-8"))
+    if producer.flush(10):
+        log.error("rejet non publié sur %s (offset %d)", config.TOPIC_REJECTS, msg.offset())
+    save_reject(conn, reason, raw)
+    rds.hincrby("meteo:stats", "messages_rejected", 1)
 
 
 def decode(msg):
@@ -30,16 +65,16 @@ def decode(msg):
     return data
 
 
-def process(conn, rds, msg):
+def process(producer, conn, rds, msg):
     try:
         data = decode(msg)
     except (TypeError, ValueError) as exc:
-        handle_invalid(msg, f"JSON illisible ({exc})")
+        handle_invalid(producer, conn, rds, msg, f"JSON illisible ({exc})")
         return False
 
     record, reasons = normalize(data.get("dataset"), data.get("city_id"), data.get("observed_at"), data.get("values"))
     if record is None:
-        handle_invalid(msg, " ; ".join(reasons))
+        handle_invalid(producer, conn, rds, msg, " ; ".join(reasons))
         return False
 
     try:
@@ -47,7 +82,7 @@ def process(conn, rds, msg):
         conn.commit()
     except psycopg.IntegrityError as exc:
         conn.rollback()
-        handle_invalid(msg, f"refusé par PostgreSQL ({exc.diag.message_primary})")
+        handle_invalid(producer, conn, rds, msg, f"refusé par PostgreSQL ({exc.diag.message_primary})")
         return False
 
     redis_store.store(rds, data["dataset"], record)
@@ -79,6 +114,7 @@ def main():
     conn = db.connect()
     db.sync_cities(conn)
     rds = redis_store.connect()
+    producer = make_producer()
     consumer = make_consumer()
     consumer.subscribe([config.TOPIC_MEASUREMENTS])
     log.info("consommateur %s abonné à %s", config.CONSUMER_GROUP, config.TOPIC_MEASUREMENTS)
@@ -92,7 +128,7 @@ def main():
                 log.error("erreur Kafka : %s", msg.error())
             elif msg is not None:
                 try:
-                    ok = process(conn, rds, msg)
+                    ok = process(producer, conn, rds, msg)
                 except psycopg.OperationalError as exc:
                     log.error("PostgreSQL indisponible (%s), nouvel essai dans %d s", exc, RETRY_DELAY)
                     conn = reconnect(conn, stop)

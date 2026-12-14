@@ -62,7 +62,11 @@ def update_alerts(client, pipe, city_id):
         pipe.zadd("meteo:alerts:log", {f"{city_id}|{alert['code']}|{alert['observed_at']}": score})
 
 
-def store(client, dataset, record):
+def distinct_member(dataset, observed_at):
+    return f"{dataset}|{observed_at.astimezone(timezone.utc).isoformat()}"
+
+
+def update_latest(client, pipe, dataset, record):
     city_id = record["city_id"]
     observed_at = record["observed_at"]
     args = [f"{dataset}_ts", int(observed_at.timestamp()), f"{dataset}_observed_at", observed_at.isoformat()]
@@ -71,14 +75,18 @@ def store(client, dataset, record):
             args += [column, "" if value is None else value]
 
     is_latest = client.eval(UPDATE_LATEST, 1, latest_key(city_id), *args) == 1
-
-    pipe = client.pipeline()
     if is_latest:
         for name, (ranking_dataset, column) in RANKINGS.items():
             if ranking_dataset == dataset and record.get(column) is not None:
                 pipe.zadd(f"meteo:rank:{name}", {city_id: record[column]})
         update_alerts(client, pipe, city_id)
-    pipe.pfadd(f"meteo:distinct:{city_id}", f"{dataset}|{observed_at.isoformat()}")
+    return is_latest
+
+
+def store(client, dataset, record):
+    pipe = client.pipeline()
+    is_latest = update_latest(client, pipe, dataset, record)
+    pipe.pfadd(f"meteo:distinct:{record['city_id']}", distinct_member(dataset, record["observed_at"]))
     pipe.hincrby("meteo:stats", "messages_ok", 1)
     pipe.hincrby("meteo:stats", f"ok_{dataset}", 1)
     pipe.set("meteo:consumer:heartbeat", datetime.now(timezone.utc).isoformat(timespec="seconds"))

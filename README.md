@@ -4,7 +4,8 @@ Projet final du module *Bases de Données Relationnelles et NoSQL* (M1 IASI).
 
 La météo et la qualité de l'air de huit villes françaises sont récupérées auprès
 d'Open-Meteo, chargées par lots (historique), diffusées en continu dans Kafka,
-stockées dans PostgreSQL et Redis, puis affichées dans un tableau de bord Streamlit.
+stockées dans PostgreSQL et Redis, puis affichées dans un tableau de bord Streamlit
+et exposées par une API FastAPI.
 
 ```mermaid
 flowchart LR
@@ -17,6 +18,8 @@ flowchart LR
     C -.->|messages invalides| KR{{Kafka<br/>meteo.rejects}}
     PG --> S[Streamlit]
     RD --> S
+    PG --> API[FastAPI]
+    RD --> API
 ```
 
 ## Cadrage
@@ -129,7 +132,7 @@ CREATE TABLE batch_checkpoint (
 );
 ```
 
-La table `batch_run` journalise chaque exécution du batch (lignes lues, insérées, mises à jour, rejetées).
+La table `batch_run` journalise chaque exécution du batch (lignes lues, insérées, mises à jour, inchangées, rejetées).
 
 Choix principaux :
 
@@ -147,7 +150,8 @@ Choix principaux :
 ### Structures Redis
 
 Redis ne garde que l'état « du moment » ; tout ce qui y est stocké est
-recalculable depuis PostgreSQL.
+recalculable depuis PostgreSQL, sauf les compteurs `meteo:stats` (des livraisons)
+et le heartbeat du consommateur.
 
 | Clé | Type | Contenu | Idempotent ? |
 |---|---|---|---|
@@ -166,3 +170,186 @@ ne garantit l'ordre qu'au sein d'une partition, et la clé envoie toutes les
 mesures d'une ville dans la même partition, donc elles sont consommées dans
 l'ordre chronologique (l'ordre entre villes différentes n'a pas d'importance).
 Les messages invalides partent dans `meteo.rejects`.
+
+## Lancer le projet
+
+Il faut seulement Docker (avec Docker Compose). Aucune installation Python n'est
+nécessaire.
+
+```bash
+cp .env.example .env        # puis changer POSTGRES_PASSWORD
+docker compose up --build
+```
+
+Au démarrage :
+
+1. PostgreSQL crée le schéma (`sql/init.sql`) ;
+2. le service `batch` télécharge l'historique (35 jours) dans `data/raw/`, le
+   charge dans PostgreSQL puis s'arrête ; sans réseau, il charge la couche brute
+   déjà présente ou, à défaut, l'échantillon `data/sample/` ;
+3. une fois le batch terminé, le producteur rejoue l'historique en simulation
+   dans Kafka, et le consommateur alimente PostgreSQL et Redis ;
+4. le tableau de bord et l'API démarrent.
+
+Adresses :
+
+- tableau de bord : http://localhost:8501
+- API : http://localhost:8000/docs
+
+Pour interroger la vraie API toutes les 15 minutes au lieu de la simulation,
+mettre `PRODUCER_MODE=live` dans `.env` puis `docker compose up -d producer`.
+
+Commandes utiles :
+
+```bash
+# relancer le batch (incrémental : seules les nouvelles heures sont insérées)
+docker compose run --rm batch
+
+# recharger toute la couche brute : tout doit ressortir "inchangées", donc aucun doublon
+docker compose run --rm batch python -m meteo.batch --full
+
+# lire les messages rejetés
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic meteo.rejects --from-beginning --max-messages 5
+
+# reconstruire Redis depuis PostgreSQL
+docker compose run --rm batch python -m meteo.rebuild_redis
+
+# lancer les tests (aucun service nécessaire)
+docker compose run --rm --no-deps -v ./tests:/app/tests -v ./pyproject.toml:/app/pyproject.toml batch sh -c "pip install -q pytest==9.2.0 && pytest -q"
+
+# arrêter, puis tout effacer (bases et Redis)
+docker compose down
+docker compose down -v
+```
+
+Sous Git Bash, préfixer les commandes qui contiennent un chemin `/app/...` ou
+`/opt/...` par `MSYS_NO_PATHCONV=1`, sinon Git Bash le transforme en chemin
+Windows. Hors Docker, les tests se lancent aussi avec
+`pip install -r requirements-dev.txt` puis `pytest`.
+
+La couche brute `data/raw/` reste sur le disque après `down -v` ; on peut la
+supprimer à la main pour repartir de zéro.
+
+## Arborescence
+
+```text
+.
+├── docker-compose.yml        services, healthchecks et dépendances
+├── Dockerfile                image Python commune à tous les services
+├── .env.example              variables à copier dans .env
+├── requirements.txt          dépendances (requirements-dev.txt : + pytest)
+├── pyproject.toml            configuration de pytest
+├── sql/init.sql              schéma PostgreSQL
+├── data/
+│   ├── raw/                  couche brute JSON Lines (non versionnée)
+│   └── sample/               7 jours réels pour travailler sans réseau
+├── src/meteo/
+│   ├── config.py             configuration (variables d'environnement)
+│   ├── cities.json           référentiel des villes
+│   ├── http_client.py        appels HTTP avec délai maximal et nouvelles tentatives
+│   ├── openmeteo.py          requêtes Open-Meteo
+│   ├── transform.py          validation, conversions d'unités, déduplication
+│   ├── db.py                 upserts, rejets, checkpoints, journal du batch
+│   ├── redis_store.py        indicateurs temps réel dans Redis
+│   ├── alerts.py             règles d'alerte
+│   ├── rebuild_redis.py      reconstruction de Redis depuis PostgreSQL
+│   ├── kafka_utils.py        producteur, consommateur et topics Kafka
+│   ├── batch/                extraction, chargement et point d'entrée du batch
+│   ├── stream/               producteur et consommateur
+│   ├── dashboard/            tableau de bord Streamlit (accueil et 3 pages)
+│   └── api/                  API FastAPI
+└── tests/                    tests unitaires pytest
+```
+
+## Doublons et reprises après panne
+
+Côté lots :
+
+- chaque mesure est écrite avec `INSERT ... ON CONFLICT (city_id, observed_at)
+  DO UPDATE ... WHERE (...) IS DISTINCT FROM (...)` : une mesure déjà présente
+  avec les mêmes valeurs n'est pas réécrite (`inchangées`), une valeur corrigée
+  par l'API est mise à jour, et il ne peut pas y avoir de doublon ;
+- `batch_checkpoint` garde la dernière heure chargée par ville et par jeu de
+  données : l'extraction reprend à cette date et le chargement ignore ce qui est
+  plus ancien. `--full` ignore les checkpoints et recharge tout, ce qui montre
+  que tout est `inchangées` ;
+- les rejets ne s'empilent pas d'une relance à l'autre grâce à l'unicité
+  `(pipeline, payload_hash, reason)` ;
+- chaque fichier est chargé dans une seule transaction : si le batch plante au
+  milieu d'un fichier, rien de ce fichier n'est gardé et le checkpoint n'avance
+  pas.
+
+Côté flux :
+
+- la livraison est « au moins une fois » : l'auto-commit Kafka est désactivé et
+  l'offset n'est validé qu'après l'écriture dans PostgreSQL et Redis ;
+- si le consommateur s'arrête entre l'écriture et la validation de l'offset, le
+  message est relu au redémarrage : `ON CONFLICT` évite le doublon en base, et le
+  script Lua de Redis ignore une mesure plus ancienne que celle déjà stockée (une
+  mesure identique réécrit les mêmes valeurs) ;
+- si PostgreSQL ou Redis tombe, le consommateur ne valide pas l'offset, revient
+  sur le message (`seek`) et réessaie après une pause : pas de perte ;
+- les HyperLogLog `meteo:distinct:*` sont idempotents (ajouter deux fois la même
+  clé ne change rien) ; les compteurs `meteo:stats` ne le sont pas, car ils
+  comptent des livraisons ;
+- Redis peut être reconstruit à tout moment depuis PostgreSQL
+  (`python -m meteo.rebuild_redis`), sans toucher aux compteurs ;
+- la clé Kafka est `city_id` : toutes les mesures d'une ville passent par la même
+  partition et sont lues dans l'ordre ;
+- un message illisible ou invalide est publié dans `meteo.rejects` et enregistré
+  dans `rejected_record` (pipeline `stream`), puis son offset est validé : le
+  consommateur ne s'arrête jamais sur un mauvais message.
+
+## Mode simulation
+
+C'est le mode par défaut (`PRODUCER_MODE=simulation`). Le producteur rejoue la
+couche brute `data/raw/`, ou l'échantillon `data/sample/` (7 jours réels, du 5 au
+11 décembre 2026) s'il n'y a pas eu d'extraction, donc sans réseau. Les mesures
+sont envoyées dans l'ordre chronologique avec `source = "replay"`, en boucle.
+
+Réglages dans `.env` :
+
+- `SIMULATION_RATE` : messages par seconde (20 par défaut) ;
+- `SIMULATION_INVALID_RATIO` : proportion de messages invalides injectés (0.03).
+
+Messages invalides injectés :
+
+- valeur hors bornes (9999 sur la première variable) ;
+- ville inconnue (`atlantis`) ;
+- horodatage illisible (`"hier soir"`) ;
+- valeur non numérique (`"beaucoup"`) ;
+- JSON tronqué.
+
+Les mesures rejouées ont les mêmes valeurs que celles chargées par le batch :
+en base, elles ressortent donc `inchangées` et gardent la source `batch`. Après
+le premier passage, les mesures rejouées sont plus anciennes que celles déjà dans
+Redis : les dernières valeurs et les classements ne bougent plus, seuls les
+compteurs continuent.
+
+## Bonus réalisés
+
+- deuxième API : la qualité de l'air (Open-Meteo Air Quality) en plus de la météo ;
+- alertes (gel, canicule, vent violent, fortes pluies, air dégradé) calculées dans
+  Redis et affichées dans le tableau de bord ;
+- API FastAPI (`/health`, `/cities`, `/cities/{ville}/latest`,
+  `/cities/{ville}/history`, `/rankings/{nom}`, `/alerts`, `/rejects`) ;
+- tests unitaires pytest (validation, client HTTP, alertes, messages du producteur) ;
+- orchestration par `depends_on` et healthchecks : le producteur attend la fin du
+  batch, les services attendent que Kafka, PostgreSQL et Redis soient prêts.
+
+## Répartition du travail
+
+- Mirac : cadrage et modélisation (README, schéma SQL), compose de base,
+  configuration, client HTTP, extraction vers la couche brute, nettoyage et
+  validation, accès PostgreSQL, indicateurs Redis, mode simulation et
+  échantillon, services producteur et consommateur.
+- Yanis : chargement incrémental, Dockerfile et service batch, producteur Kafka,
+  consommateur idempotent, topic de rejets, alertes, tableau de bord Streamlit,
+  API FastAPI, tests, reconstruction de Redis, README final.
+
+## Utilisation de l'IA
+
+Nous avons utilisé Claude (Anthropic) comme assistant : aide à la conception,
+génération d'une partie du code et des tests, relecture et rédaction de la
+documentation. Tout le code a été relu, testé dans Docker, et nous sommes
+capables de l'expliquer.
